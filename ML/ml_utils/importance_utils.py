@@ -1,4 +1,5 @@
 import math
+from itertools import combinations
 from typing import Optional
 
 import numpy as np
@@ -11,28 +12,57 @@ from sklearn.metrics import (
     recall_score, f1_score, confusion_matrix
 )
 from sklearn.utils import check_random_state
-
-try:
-    import shap
-except ImportError:
-    shap = None
+from sklearn.svm import SVC
 
 
-def save_feature_importances(model, feature_names, out_prefix: str):
-    try:
-        if hasattr(model, "feature_importances_"):
-            imp = np.asarray(model.feature_importances_)
-        elif hasattr(model, "coef_"):
-            imp = np.ravel(np.asarray(model.coef_))
+
+def save_feature_importances(model, feature_names, out_prefix: str, class_names=None, positive_index=None):
+    """Export native importance or equally weighted multiclass coefficient magnitudes."""
+    details = None
+    if hasattr(model, "feature_importances_"):
+        importance = np.asarray(model.feature_importances_, dtype=float)
+        method = "feature_importances_"
+    elif hasattr(model, "coef_"):
+        coef = np.atleast_2d(np.asarray(model.coef_, dtype=float))
+        if coef.ndim != 2:
+            raise ValueError(f"Unexpected coefficient shape {coef.shape}")
+        classes = list(model.classes_) if class_names is None else list(class_names)
+        if len(classes) == 2 and len(coef) == 1:
+            # Binary sklearn coefficients point towards model.classes_[1].
+            reverse = positive_index is not None and model.classes_[0] == positive_index
+            importance = -coef[0] if reverse else coef[0]
+            method = "signed_coefficient"
         else:
-            return
-        n = min(len(feature_names), len(imp)) if feature_names else len(imp)
-        names = feature_names[:n] if feature_names else [f"f{i}" for i in range(n)]
-        pd.DataFrame({"feature": names, "importance": imp[:n]}).to_csv(
-            f"{out_prefix}_feature_importances.csv", index=False
-        )
-    except Exception:
-        pass
+            if isinstance(model, SVC):
+                labels = [f"{a} vs {b}" for a, b in combinations(classes, 2)]
+                unit = "class_pair"
+            else:
+                labels = classes
+                unit = "class"
+            if len(labels) != len(coef):
+                raise ValueError(f"Expected {len(labels)} coefficient rows, got {len(coef)}")
+            importance = np.mean(np.abs(coef), axis=0)
+            method = f"mean_absolute_coefficient_by_{unit}"
+            details = labels, unit, coef
+    else:
+        return "unavailable"
+
+    names = list(feature_names) if feature_names is not None else [
+        f"f{i}" for i in range(len(importance))
+    ]
+    if importance.shape != (len(names),) or not np.isfinite(importance).all():
+        raise ValueError(f"Invalid feature importance for {len(names)} features: {importance.shape}")
+    pd.DataFrame({"feature": names, "importance": importance}).to_csv(
+        f"{out_prefix}_feature_importances.csv", index=False
+    )
+    if details is not None:
+        labels, unit, coef = details
+        pd.DataFrame({
+            "feature": np.tile(names, len(labels)),
+            unit: np.repeat(labels, len(names)),
+            "coefficient": coef.ravel(),
+        }).to_csv(f"{out_prefix}_coefficients_by_{unit}.csv", index=False)
+    return method
 
 
 def compute_basic_metrics(y_true, proba, pred=None):
@@ -57,7 +87,7 @@ def compute_basic_metrics(y_true, proba, pred=None):
     return m
 
 
-def compute_multiclass_metrics(y_true, y_proba, class_names):
+def compute_multiclass_metrics(y_true, y_proba, class_names, pred=None):
     """
     Compute comprehensive multiclass metrics including calibration
     
@@ -69,7 +99,7 @@ def compute_multiclass_metrics(y_true, y_proba, class_names):
     Returns:
         dict: Comprehensive metrics dictionary
     """
-    y_pred = np.argmax(y_proba, axis=1)
+    y_pred = np.argmax(y_proba, axis=1) if pred is None else np.asarray(pred).ravel()
     n_classes = len(class_names)
     
     accuracy = accuracy_score(y_true, y_pred)
@@ -176,7 +206,7 @@ def save_calibration_table(y_true, proba, bins=10, out_csv=None):
     try:
         p = proba[:, 1] if proba.ndim == 2 else proba.ravel()
         cuts = np.linspace(0, 1, bins + 1)
-        idx = np.digitize(p, cuts, right=True)
+        idx = np.maximum(1, np.digitize(p, cuts, right=True))
         rows = []
         for b in range(1, bins + 1):
             mask = idx == b
@@ -201,7 +231,7 @@ def expected_calibration_error(y_true, proba, n_bins: int = 10) -> Optional[floa
     try:
         p = proba[:, 1] if proba.ndim == 2 else proba.ravel()
         bins = np.linspace(0, 1, n_bins + 1)
-        idx = np.digitize(p, bins, right=True)
+        idx = np.maximum(1, np.digitize(p, bins, right=True))
         ece = 0.0
         for b in range(1, n_bins + 1):
             mask = idx == b
@@ -239,27 +269,62 @@ def multiclass_expected_calibration_error(y_true, y_proba, n_bins=10):
     return float(np.nanmean(ece_values)) if ece_values else 0.0
 
 
-def shap_top_features(model, X, feature_names, top_n=20):
-    if shap is None:
-        return []
+def probability_shap(model, X, feature_names, *, seed=42, rounds=8, background_size=16):
+    """Explain every class on the probability scale using antithetic permutations."""
+    import shap
+    X = np.asarray(X, dtype=float)
+    if X.ndim != 2 or X.shape[1] != len(feature_names) or not np.isfinite(X).all():
+        raise ValueError("SHAP input must be finite and match the feature names")
+    rng = np.random.default_rng(seed)
+    indices = rng.choice(len(X), min(background_size, len(X)), replace=False)
+    background = X[indices]
+
+    class ExactMatchMasker(shap.maskers.Independent):
+        def invariants(self, x):
+            # Tiny relative abundances can be distinct even when np.isclose is true.
+            return self.data == x
+
+    masker = ExactMatchMasker(background, max_samples=len(background))
+    # SHAP's permutation implementation seeds NumPy's global RNG.
+    state = np.random.get_state()
     try:
-        if hasattr(model, "feature_importances_"):
-            explainer = shap.TreeExplainer(model)
-        else:
-            explainer = shap.Explainer(
-                model, X, feature_names=feature_names if feature_names else None
-            )
-        sv = explainer(X)
-        vals = sv.values
-        if vals.ndim == 3:
-            scores = np.mean(np.abs(vals), axis=(0, 2))
-        else:
-            scores = np.mean(np.abs(vals), axis=0)
-        order = np.argsort(scores)[::-1]
-        idx = order[: min(top_n, len(order))]
-        return [feature_names[i] for i in idx]
-    except Exception:
-        return []
+        explainer = shap.PermutationExplainer(
+            model.predict_proba, masker, feature_names=list(feature_names), seed=seed
+        )
+        explanation = explainer(X, max_evals=rounds * (2 * X.shape[1] + 1), silent=True)
+    finally:
+        np.random.set_state(state)
+    values = np.asarray(explanation.values)
+    base = np.asarray(explanation.base_values)
+    probabilities = model.predict_proba(X)
+    if values.shape != (*X.shape, probabilities.shape[1]) or base.shape != probabilities.shape:
+        raise ValueError(f"Unexpected SHAP dimensions: {values.shape}, {base.shape}")
+    reconstructed = base + values.sum(axis=1)
+    if not np.isfinite(reconstructed).all() or not np.allclose(
+            reconstructed, probabilities, atol=1e-6, rtol=1e-5):
+        raise ValueError("SHAP contributions do not reconstruct predict_proba")
+    return values, base, indices, float(np.max(np.abs(reconstructed - probabilities)))
+
+
+def save_probability_shap(model, X, feature_names, classes, prefix, sample_ids, seed):
+    values, base, indices, error = probability_shap(model, X, feature_names, seed=seed)
+    if values.shape[2] != len(classes):
+        raise ValueError("SHAP class count does not match the label encoder")
+    per_class = np.abs(values).mean(axis=0)
+    scores = per_class.mean(axis=1)
+    ranking = pd.DataFrame({"shap_feature": feature_names, "mean_abs_shap": scores})
+    for k, label in enumerate(classes):
+        ranking[f"mean_abs_shap_{label}"] = per_class[:, k]
+    ranking = ranking.sort_values("mean_abs_shap", ascending=False, kind="stable")
+    ranking.head(20).to_csv(f"{prefix}_shap_top20.csv", index=False)
+    ranking.to_csv(f"{prefix}_shap_all.csv", index=False)
+    np.savez_compressed(f"{prefix}_shap_values.npz", values=values, base_values=base,
+                        features=np.asarray(feature_names, dtype=str),
+                        classes=np.asarray(classes, dtype=str), background_indices=indices,
+                        sample_ids=np.asarray(sample_ids, dtype=str))
+    return {"method": "PermutationExplainer", "output": "predict_proba",
+            "samples": len(X), "features": len(feature_names), "classes": list(classes),
+            "background_size": len(indices), "seed": seed, "max_additivity_error": error}
 
 
 def conditional_group_permutation_importance(
@@ -287,11 +352,12 @@ def conditional_group_permutation_importance(
     return df
 
 
-def safe_auc_scorer(estimator, X, y):
+def safe_auc_scorer(estimator, X, y, positive_index):
     try:
         proba = estimator.predict_proba(X)
         if proba.ndim == 2 and proba.shape[1] == 2:
-            return float(roc_auc_score(y, proba[:, 1]))
+            column = list(estimator.classes_).index(positive_index)
+            return float(roc_auc_score(y == positive_index, proba[:, column]))
         return float(roc_auc_score(y, proba, multi_class="ovo"))
     except Exception:
         return float("nan")
@@ -303,7 +369,7 @@ def _mean_std_ci(vals, alpha=0.05):
     if n == 0:
         return np.nan, np.nan, (np.nan, np.nan)
     if n == 1:
-        return vals[0], float("nan"), (vals[0], vals[0])
+        return vals[0], np.nan, (np.nan, np.nan)
     m = float(np.mean(vals))
     s = float(np.std(vals, ddof=1))
     tcrit = float(t.ppf(1 - alpha / 2, df=n - 1))

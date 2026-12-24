@@ -1,157 +1,120 @@
-# ngs_qpcr_pub
-Code and scripts from "Comparison of qPCR and 16S rRNA NGS for Quantitative Analysis of Human Gut Microbiota" study.
+# qPCR and 16S rRNA sequencing of the human gut microbiota
 
-This repository contains a pipeline for classification from a tabular data with group-aware nested cross-validation, optional class rebalancing, and post-hoc explainability (SHAP).
+Code and data for *Comparison of qPCR and 16S rRNA NGS for Quantitative Analysis of Human Gut Microbiota*.
 
-## Table of Contents
+## Repository structure
 
--   [Environment](#environment)
--   [Repository Structure](#repository-structure)
--   [Input Data](#input-data)
--   [CLI arguments](#cli-arguments)
--   [How to run](#how-to-run)
--   [Outputs](#outputs)
--   [R Scripts](#r-scripts)
+```text
+datasets/                 Study data and sample metadata
+ML/
+  ML_testing_subsets/     Classification datasets and cohort subsets
+  ml_utils/               Python pipeline and classifier grids
+  requirements.txt        Python dependencies
+R/                        Statistical analysis and visualization
+```
 
-## Environment
+## Machine learning
 
-### Requirements
+The pipeline compares 15 classifier families for extraction kit and disease group classification using qPCR and 16S rRNA sequencing data. The [input files](ML/ML_testing_subsets/) include multiple subsets of the same cohorts.
 
-A requirements.txt is located in ngs_qpcr_pub/ML. Install it into a clean Python 3.10 environment:
+### Installation
 
-``` bash
-# using conda + pip
-conda create -n micro-ml python=3.10 numpy=1.26.4 scipy=1.12.0 pandas=2.3.1 scikit-learn=1.4.2 -c conda-forge -y
+Start in the repository root with Conda installed.
+
+```bash
+conda create -n micro-ml -c conda-forge python=3.12.6 -y
 conda activate micro-ml
-pip install -r ngs_qpcr_pub/ML/requirements.txt
+python -m pip install -r ML/requirements.txt
+cd ML
 ```
 
-You can choose models and hyperparametrs in ml_utils/models.py.
+### Run one dataset
 
-## Repository Structure
+Run the full [model search](ML/ml_utils/models.py) on the independent qPCR CE cohort (46 patients, one sample per kit per patient). Run all examples from `ML/`.
 
-```
-ngs_qpcr_pub/
-├─ datasets/                    # studied datasets
-├─ R/
-|  ├─ spearman_boxplot.R        # correlation analysis and abundance comparison 
-|  ├─ statistics_pipeline.R     # multivariate statistics workflow
-|  └─ nmds_3d/                  # interactive 3D NDMS plots
-└─ ML/
-   ├─ ML_testing_subsets.txt    # 43 subsets of data
-   ├─ requirements.txt          # install this
-   └─ ml_utils/
-      ├─ models.py              # list of classifiers + hyperparam grids
-      ├─ model_selection.py     # main entrypoint (nested CV, reports)
-      ├─ transforms.py          # preprocessing / normalization
-      ├─ importance_utils.py    # metrics, calibration, SHAP
-      └─ io_utils.py            # CSV loading, target/ID handling
+```bash
+python -m ml_utils.model_selection --data ML_testing_subsets/pcr.met.CE.csv --norm log10 --shap --output-root ../results/CE
 ```
 
-## Input Data
+Open `../results/CE/pcr_met_CE/report.json` to review the models selected in each fold. Omit `--shap` to skip SHAP calculations.
 
-Input files are CSV. You specify:
-- a target column (`--target-col`, for example "Disease"),
-- a group/ID column (`--id-col`, e.g. patient or sample group),
-- optional columns to exclude from features (`--exclude-cols`).
+### Batch processing
 
-Helper utilities sanitize columns, encode Sex → Sex_enc, and automatically select numeric microbiome signatures while keeping common covariates (e.g., Sex_enc, Age, BMI).
+To classify disease groups using both NGS taxonomies, pass both files in one command.
 
-Notes:
-
-- Delimiter and encoding are auto-detected (,/;, UTF-8/CP1251 supported).
-- Features = all non-excluded columns except target/ID; missing values are safely imputed.
-- Multiclass is supporte and per-class scoring uses label names exactly as in the data.
-- Grouped CV requires ≥2 samples per class per fold. Tiny classes will be auto-skipped in inner splits.
-
-
-## CLI arguments
-
-`model_selection.py` exposes the following arguments (main ones):
-
-- `--data <paths...>`: one or more CSV files to process.
-- `--target-col <str>`: target label column (e.g., Disease).
-- `--id-col <str>`: group ID column (ensures group-aware splits).
-- `--exclude-cols <str ...>`: columns to drop from features.
-- `--norm {NONE,log10,CLR,DEICODE}`: normalization mode (default: NONE).
-- `--outer-folds <int>` / `--inner-folds <int>`: CV folds (default 5/3).
-- `--seed <int>`: random seed.
-- `--scoring <expr>`: Scoring by chosen metric for model selection (see below).
-- `--main_group <str>`: Optional group focus if not specified explicitly in the scoring argument.
-- `--use-smote`: Optional enable SMOTE (default is off).
-- `--corr-threshold <float>`: |corr(CLR)| threshold for redundancy filter (non-DEICODE).
-- `--deicode-components <int>`: number of DEICODE RPCA components (DEICODE only).
-- `--output-root <path>`: output directory (default msel_out).
-- `--skip-models <names ...>`: exclude some classifiers by name.
-
-### Available metrics & Scoring
-
-- Binary/OVR: `roc_auc`, `pr_auc`, `f1`, `accuracy`, `balanced_accuracy`, `log_loss`
-
-- Macro (class-balanced): `macro_pr_auc`, `macro_f1`
-
-- Tuned: *_tuned (e.g., `f1_tuned`) — decision threshold is optimized on inner-CV, then used for evaluation.
-
-#### Scoring
-
-Combine metrics with +, apply weights with *.
-
-- Per-class metric: metric[ClassName] (e.g., pr_auc[PF]). If class omitted, `--main_group` supplies the default.
-
-- Macro metrics (macro_*) aggregate across classes and ignore `--main_group`.
-
-``` bash
-# Examples
---scoring "roc_auc+f1_tuned"
---scoring "pr_auc+f1_tuned" --main_group PF
---scoring "macro_pr_auc+macro_f1"
---scoring "pr_auc[HFpEF]*2 + pr_auc[HFrEF]*2 + macro_f1"
+```bash
+python -m ml_utils.model_selection --data ML_testing_subsets/rdp_rel.dis.merged.csv ML_testing_subsets/silva_rel.dis.merged.csv --norm CLR --shap --output-root ../results/NGS
 ```
 
-## How to run
+Use `--data ML_testing_subsets` to process every CSV directly in that folder. Multiple modes such as `--norm NONE log10` run a separate search for each dataset and mode. Full searches use parallel CPU processing and can take considerable time. Use a fresh output directory for each run.
 
-**A) Minimal direct call (one file)**
+### Input data
 
-```
-# from the repository root
-export PYTHONPATH="ngs_qpcr_pub/ML:${PYTHONPATH}"
-python ngs_qpcr_pub/ML/model_selection.py \
-  --data data.csv \
-  --target-col Disease \
-  --id-col Name \
-  --exclude-cols Method \
-  --scoring "pr_auc+f1_tuned" \
-  --main_group PF \
-  --outer-folds 5 --inner-folds 3 \
-  --seed 42 \
-  --output-root msel_out
+For study files, the pipeline infers the target, grouping column and scoring rule. Keep [qPCR metadata](datasets/df.pcr.meta.csv) in place to map extraction IDs to patients. Paired CE samples share a `SampleID`.
+
+For custom CSVs, use one row per sample, a class label, a patient ID shared by all samples from that patient, and nonnegative numeric abundance columns. Exclude unrelated numeric metadata with `--exclude-cols`. Age, BMI and sex are excluded by default.
+
+Specify `--scoring` when the target or feature names do not follow the study conventions. For example, a disease dataset with columns `Outcome` and `PatientID` can use macro-averaged scores.
+
+```bash
+python -m ml_utils.model_selection --data custom.csv --target-col Outcome --id-col PatientID --scoring macro_pr_auc+macro_f1 --output-root ../results/custom
 ```
 
-**B) Multiple files + DEICODE example**
+For binary class-specific scores, provide the exact positive label, e.g. `--scoring roc_auc+f1 --main_group Case`.
 
-```
-export PYTHONPATH="ngs_qpcr_pub/ML:${PYTHONPATH}"
-python ngs_qpcr_pub/ML/model_selection.py \
-  --data data.csv data2.csv data3.csv \
-  --target-col Disease \
-  --id-col Name \
-  --exclude-cols Method \
-  --norm DEICODE --deicode-components 50 \
-  --scoring "macro_pr_auc+macro_f1"
-  --outer-folds 5 --inner-folds 3 \
-  --seed 42 \
-  --output-root msel_out
-```
+<details>
+<summary>Command-line options and defaults</summary>
 
-You can also use a Bash wrapper.
+| Option | Default | Purpose |
+|---|---|---|
+| `--data` | Required | One or more CSV files or directories |
+| `--output-root` | `msel_out` | Directory for results |
+| `--target-col`, `--id-col` | `auto` | Outcome and patient grouping columns |
+| `--norm` | `NONE` | One or more of `NONE`, `log10`, `CLR`, `DEICODE` |
+| `--qpcr-scale` | `auto` | Set the qPCR input scale for `log10`: `auto`, `absolute` or `relative` |
+| `--scoring` | `auto` | Model selection criterion |
+| `--main_group` | Inferred | Positive class for binary reports and class-specific scoring |
+| `--outer-folds`, `--inner-folds` | `5`, `3` | Number of validation and tuning folds |
+| `--seed` | `42` | Random seed |
+| `--skip-models` | None | Classifiers to omit, e.g. `--skip-models MLP SVC` |
+| `--include-covariates` | None | Include selected demographics, e.g. `Age BMI Sex` |
+| `--exclude-cols` | None | Additional columns to exclude, overriding explicit inclusion |
+| `--corr-threshold` | `0.98` | Absolute Pearson correlation cutoff on CLR values |
+| `--use-smote` | Off | Apply adaptive SMOTE to training samples |
+| `--loo` | Off | Repeat model selection for each held-out patient |
+| `--shap` | Off | Explain the final model’s class probabilities |
 
-## Outputs
+Run `python -m ml_utils.model_selection --help` for all options.
 
-For each input CSV, an output folder is created under `--output-root/<file_stem>`, containing:
+</details>
 
-- out-of-fold predictions and metrics, best params, summary JSON, and a Markdown report;
-- feature importance / SHAP top-20 CSVs; optional DEICODE loadings;
-- LOO accuracy summary.
+<details>
+<summary>Preprocessing</summary>
+
+The `log10` mode uses `log10(x + 1)` for absolute qPCR abundances and `log10(x + 10⁻⁶)` otherwise. The pipeline recognizes qPCR by the `PCR_` or `GE_GR_` feature prefix. In `auto` mode, it treats qPCR files with `_rel` in the filename as relative and all other qPCR files as absolute.
+
+Preprocessing is fitted within each training split. For `NONE`, `log10` and `CLR`, the pipeline retains the most prevalent feature in each group of highly correlated features identified on CLR-transformed abundances.
+
+DEICODE uses robust PCA instead of the correlation filter and projects held-out samples onto the training axes. Optional covariates are median-imputed and standardized. QDA uses PCA retaining 95% of the variance.
+
+</details>
+
+## Results
+
+Each dataset has its own directory under `--output-root`. When multiple normalization modes are requested, results are grouped by mode first. A run with more than one dataset–mode combination also writes `all_datasets_outer_cv_summary.csv` at the output root.
+
+| File | Contents |
+|---|---|
+| `*_outer_cv_summary.csv` | Outer-fold means, sample SDs and approximate 95% Student’s t intervals |
+| `*_fold_distribution.csv` | Patient counts, class balance and overlap by split |
+| `*_nested_oof_preds.csv` | Held-out predictions, labels, fold IDs and probabilities for each class |
+| `metrics.json` | Metrics pooled across out-of-fold predictions, which may differ from fold means |
+| `report.json`, `*_report.md` | Log transformation settings, selected models, scores and optional analyses |
+| `best_params.json` | Final model and parameters selected on the full dataset |
+| `*_feature_importances.csv` | Feature importance or coefficients, when supported by the model |
+| `*_shap_all.csv`, `*_shap_top20.csv` | Full feature ranking and up to 20 leading features with `--shap` |
+
+Check `N_folds` against `Total_folds` before reporting fold means. For binary tasks, `proba` is the positive-class probability and `p_<class>` gives each class probability.
 
 ## R Scripts
 

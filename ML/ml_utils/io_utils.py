@@ -22,7 +22,9 @@ def load_data(path: Union[str, Path], *, verbose: bool = True) -> pd.DataFrame:
     for enc in encs:
         for sep in seps:
             try:
-                df = pd.read_csv(p, sep=sep, encoding=enc, engine="python")
+                df = pd.read_csv(p, sep=sep, encoding=enc,
+                                 engine="c" if sep == ";" else "python",
+                                 decimal="," if sep == ";" else ".")
                 if df.shape[1] >= 2:
                     if verbose:
                         print(
@@ -52,9 +54,31 @@ def load_data(path: Union[str, Path], *, verbose: bool = True) -> pd.DataFrame:
         raise last_err or e
 
 
+def patient_groups(df: pd.DataFrame, id_col: str):
+    """Resolve study PCR extraction IDs without changing the original sample IDs."""
+    ids = df[id_col].astype("string").str.strip()
+    if ids.isna().any() or ids.eq("").any():
+        raise ValueError(f"Missing identifiers in {id_col}")
+    if id_col in {"Name", "Sample"} and (
+        ids.str.match(r"^MHF-\d+-").any()
+        or any(c.startswith("PCR_") for c in df.columns)
+    ):
+        path = Path(__file__).resolve().parents[2] / "datasets" / "df.pcr.meta.csv"
+        meta = pd.read_csv(path, sep=";", dtype=str, usecols=["Sample", "Name"])
+        mapping = meta.set_index("Sample", verify_integrity=True)["Name"]
+        patients = ids.map(mapping).where(~ids.isin(mapping.values), ids)
+        if patients.isna().any():
+            raise ValueError(f"Unmapped PCR identifiers: {ids[patients.isna()].head().tolist()}")
+        ids = patients
+    return ids.to_numpy(dtype=str)
+
+
+SEX_COLUMNS = ("Sex", "Пол", "Sex_enc")
+
+
 def ensure_sex_encoded(df):
     sex_col = None
-    for cand in ["Sex", "Пол"]:
+    for cand in SEX_COLUMNS[:-1]:
         if cand in df.columns:
             sex_col = cand
             break
@@ -94,15 +118,29 @@ def encode_target(df: pd.DataFrame, target_col: str):
 
 
 def select_feature_blocks(
-    df: pd.DataFrame, target_col: str, id_col: str, exclude_cols: list
+    df: pd.DataFrame, target_col: str, id_col: str, exclude_cols: list,
+    include_covariates=(),
 ):
-    excl = set(exclude_cols or [])
-    drop_cols = [c for c in df.columns if c in excl or c.startswith("Unnamed")]
+    # Resolve exclusions before deriving features. Keep identifiers for splitting
+    # and reporting even when they are explicitly excluded from training.
+    reserved = {target_col, id_col}
+    excl = set(exclude_cols or []) | reserved
+    requested = set(include_covariates or ())
+    if "all" not in requested:
+        excl.update({"Age", "BMI"} - requested)
+        if requested.isdisjoint(SEX_COLUMNS):
+            excl.update(SEX_COLUMNS)
+    if excl.intersection(SEX_COLUMNS):
+        excl.update(SEX_COLUMNS)
+    drop_cols = [c for c in df.columns if c not in reserved
+                 and (c in excl or c.startswith("Unnamed"))]
     if drop_cols:
         df.drop(columns=drop_cols, inplace=True, errors="ignore")
 
-    exclude = set((exclude_cols or []) + [target_col, id_col, "Sex", "Пол", "Sex_enc"])
-    covs = [c for c in ["Sex_enc", "Age", "BMI"] if c in df.columns]
+    if not excl.intersection(SEX_COLUMNS):
+        ensure_sex_encoded(df)
+    exclude = excl.union(SEX_COLUMNS)
+    covs = [c for c in ["Sex_enc", "Age", "BMI"] if c in df.columns and c not in excl]
 
     micro_cols = []
     for c in df.columns:
